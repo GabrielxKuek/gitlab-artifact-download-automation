@@ -27,11 +27,12 @@
 import { fail } from "assert";
 import fs from "fs";
 import readlineSync from "readline-sync"
+import { pipeline } from "stream";
 
 // =============
 // config
 // =============
-const ACCESS_TOKEN = "glpat-Ny6GvsSZgpIbWoJyTgPR7m86MQp1OmYwNzJkCw.01.120fgzusm";
+const ACCESS_TOKEN = "glpat-SkiweeIF0TphHLzX8fJ6xm86MQp1OmYwNzJkCw.01.1210ygug3";
 const PROJECT_ROOT_ID = "116579421";
 
 // =============
@@ -70,15 +71,21 @@ async function getProjectsList() {
     
     const response = await handleRequest(url)
 
+    let projects = await response.json() 
+
     // need test this part for returned response format
     // assuming directly inside
     let projectsList = new Array()
 
-    console.log("\n====\nProjects found: ====\n")
-    for (let project in response) {
-        projectsList.push(project.id)
+    console.log("\n====Projects found: ====\n")
+
+    projects.forEach((project, index) => {
+        projectsList.push({
+            id: project.id,
+            name: project.name
+        })
         process.stdout.write(project.name + ", ")
-    }
+    })
     console.log("\n==========================")
 
     return projectsList
@@ -98,35 +105,40 @@ async function getProjectsList() {
  */
 async function getArtifactByProjectId(
     project_id,
-    working_branch = "master",
-    artifact_path = "reports/projector-dependency-check-report.html",
-    job_name = "dependency-check",
-    output_file = "output"
+    artifact_path,
+    output_file,
+    working_branch = "main",
+    job_name = "dependency-check"
 ) {
-  const url = `https://gitlab.com/api/v4/projects/${project_id}/jobs/artifacts/${working_branch}/raw/${artifact_path}?job=${job_name}`;
+    const url = `https://gitlab.com/api/v4/projects/${project_id}/jobs/artifacts/${working_branch}/raw/${artifact_path}?job=${job_name}`;
 
-  const response = await handleRequest(url)
+    const response = await handleRequest(url)
 
-  const buffer = Buffer.from(await response.arrayBuffer());
-  fs.writeFileSync(output_file, buffer);
-  console.log(`Saved to ${output_file}`);
+    if (!response) {
+        console.error(`Failed to download artifact for project ${project_id}`);
+        return false; // Or throw an error
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    fs.writeFileSync(output_file, buffer);
+    console.log(`Saved to ${output_file}`);
 }
 /**
- * default - root_id, master
+ * default - root_id, main
  * @param {*} project_id
  * @param {*} working_branch
  */
 async function triggerPipeline(
     project_id,
-    working_branch = "master"
+    working_branch = "main"
 ) {
     const url = `https://gitlab.com/api/v4/projects/${project_id}/pipeline?ref=${working_branch}`
     
     const response = await handleRequest(url, "POST")
+    let job = await response.json()
+    let jobId = job.id
 
-    let jobId = response.id
-
-    console.log("\n====\nJob Created: ====\n")
+    console.log("\n==== Job Created: ====\n")
     console.log(jobId)
     console.log("\n==========================")
 
@@ -140,8 +152,9 @@ async function pingPipelineStatus(
     const url = `https://gitlab.com/api/v4/projects/${project_id}/pipelines/${pipeline_id}`
 
     const response = await handleRequest(url)
+    const pipelineStatus = await response.json()
 
-    return response.status
+    return pipelineStatus.status
     // switch (response.status) {
     //     case "success":
     //         // proceed to trigger next pipeline
@@ -157,10 +170,11 @@ async function pingPipelineStatus(
 }
 
 // starts project
-function main() {
+async function main() {
     // config
     let failedProjects = new Array()
     let successfulProjects = new Array()
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
     // business logic
     console.log("starting process ₍ᐢ. ̫.ᐢ₎ \tresources will be downloaded in output.zip relative to the location this script is running\n")
@@ -173,10 +187,10 @@ function main() {
     let retryAttempts = readlineSync.question("Input number of retrys before triggering next pipeline: ")
     
     // 2&3. system queries for subgroups within the group
-    let listOfProjects = getProjectsList()
+    let listOfProjects = await getProjectsList()
 
     // 4. iterate over each project
-    for (let projectId in listOfProjects) {
+    for (const project of listOfProjects) {
         // 4.1. trigger pipeline
         let pipelineId = 0;
         let retryFlag = true;
@@ -185,54 +199,66 @@ function main() {
 
         while (retryFlag) {
             if (triggerFlag) {
-                pipelineId = triggerPipeline(projectId, undefined)
+                pipelineId = await triggerPipeline(project.id, undefined)
+                // let butt = 2097746349
+                // let butt2 = 2097746873
+
+                // if (pipelineId == 0) {
+                //     pipelineId = butt
+
+                // } else {
+                //     pipelineId = butt2
+                // }
             }
 
-            setTimeout(() => {
-                let pipelineStatus = pingPipelineStatus(projectId, pipelineId)
+            await sleep(10000);
 
-                switch (pipelineStatus) {
-                    case "success":
-                        // 4.2.1. if success, proceed to trigger next pipeline
-                        getArtifactByProjectId(projectId);
+            let pipelineStatus = await pingPipelineStatus(project.id, pipelineId)
+
+            switch (pipelineStatus) {
+                case "success":
+                    let artifact_path = `reports/${project.name}-dependency-check-report.html`
+                    console.log("\n"+artifact_path+"\n")
+                    // 4.2.1. if success, proceed to trigger next pipeline
+                    await getArtifactByProjectId(project.id, artifact_path, artifact_path);
+                    retryFlag = false;
+                    triggerFlag = false;
+                    successfulProjects.push(project.id)
+                    break;
+
+                case "failed":
+                    // 4.2.2. if fail, proceed to trigger pipeline again
+                    counter++;
+
+                    if (counter >= retryAttempts) {
+                        console.log(`run failed for ${project.id} after ${retryAttempts} attempts`);
                         retryFlag = false;
                         triggerFlag = false;
-                        successfulProjects.push(projectId)
-                        break;
+                        failedProjects.push(project.id)
 
-                    case "failed":
-                        // 4.2.2. if fail, proceed to trigger pipeline again
+                    } else {
+                        retryFlag = true;
+                        triggerFlag = true;
+                    }
+                    break;
+
+                default: // inclusive of "pending status"
+                    // pingPipelineStatus in 3 minutes
+                    if (pipelineStatus != "pending") {
                         counter++;
+                    }
 
-                        if (counter >= retryAttempts) {
-                            console.log(`run failed for ${projectId} after ${retryAttempts} attempts`);
-                            retryFlag = false;
-                            triggerFlag = false;
-                            failedProjects.push(projectId)
+                    if (counter >= retryAttempts) {
+                        console.log(`run failed for ${project.id} after ${retryAttempts} attempts`);
+                        retryFlag = false;
+                        triggerFlag = false;
+                        failedProjects.push(project.id)
 
-                        } else {
-                            retryFlag = true;
-                            triggerFlag = true;
-                        }
-                        break;
-
-                    default: // inclusive of "pending status"
-                        // pingPipelineStatus in 3 minutes
-                        if (pipelineStatus != "pending") {
-                            counter++;
-                        }
-
-                        if (counter >= retryAttempts) {
-                            retryFlag = false;
-                            triggerFlag = false;
-                            failedProjects.push(projectId)
-
-                        } else {
-                            retryFlag = true;
-                            triggerFlag = false;
-                        }
-                }
-            }, 300000)
+                    } else {
+                        retryFlag = true;
+                        triggerFlag = false;
+                    }
+            }
         }
     }
     console.log("program is over ദ്ദി ˉ͈̀꒳ˉ͈́ )✧")
